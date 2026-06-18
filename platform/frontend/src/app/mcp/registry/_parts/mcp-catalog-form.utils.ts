@@ -12,6 +12,23 @@ import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 type McpCatalogApiData =
   archestraApiTypes.CreateInternalMcpCatalogItemData["body"];
 
+type JsonObject = Record<string, unknown>;
+
+export type PastedMcpServerConfig = Partial<
+  Pick<
+    McpCatalogFormValues,
+    | "name"
+    | "description"
+    | "serverType"
+    | "serverUrl"
+    | "authMethod"
+    | "includeBearerPrefix"
+    | "authHeaderName"
+    | "additionalHeaders"
+    | "localConfig"
+  >
+>;
+
 // Transform function to convert form values to API format
 export function transformFormToApiData(
   values: McpCatalogFormValues,
@@ -245,6 +262,423 @@ export function transformFormToApiData(
   data.environmentId = values.environmentId ?? null;
 
   return data;
+}
+
+export function parsePastedMcpServerConfig(
+  text: string,
+): PastedMcpServerConfig | null {
+  const parsed = parseJsonObject(text);
+  if (!parsed) return null;
+
+  const archestraManifest = parseArchestraManifest(parsed);
+  if (archestraManifest) {
+    return transformExternalCatalogToFormValues(archestraManifest);
+  }
+
+  const officialRegistryServer = parseOfficialRegistryServer(parsed);
+  if (officialRegistryServer) return officialRegistryServer;
+
+  const inputs = parseInputDefinitions(parsed.inputs);
+  const namedServer = findNamedServerConfig(parsed);
+  if (!namedServer) return null;
+
+  return mapMcpClientConfigToFormValues(
+    namedServer.name,
+    namedServer.config,
+    inputs,
+  );
+}
+
+function parseJsonObject(text: string): JsonObject | null {
+  try {
+    const parsed: unknown = JSON.parse(text.trim());
+    return isJsonObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseArchestraManifest(
+  value: JsonObject,
+): archestraCatalogTypes.ArchestraMcpServerManifest | null {
+  const server = value.server;
+  if (
+    isJsonObject(server) &&
+    (server.type === "remote" || server.type === "local")
+  ) {
+    return value as archestraCatalogTypes.ArchestraMcpServerManifest;
+  }
+  return null;
+}
+
+function parseOfficialRegistryServer(
+  value: JsonObject,
+): PastedMcpServerConfig | null {
+  const server =
+    isOfficialRegistryShape(value.server) ?? isOfficialRegistryShape(value);
+  if (!server) return null;
+
+  const firstRemote = server.remotes?.find(
+    (remote) => isJsonObject(remote) && typeof remote.url === "string",
+  );
+  if (isJsonObject(firstRemote) && typeof firstRemote.url === "string") {
+    return {
+      name: getOptionalStringProperty(server, "title") ?? server.name,
+      description: getOptionalStringProperty(server, "description") ?? "",
+      serverType: "remote",
+      serverUrl: firstRemote.url,
+      authMethod: "none",
+      includeBearerPrefix: true,
+    };
+  }
+
+  const firstPackage = server.packages?.find(isJsonObject);
+  if (!firstPackage) return null;
+
+  const environment = parseOfficialPackageEnvironment(
+    firstPackage.environmentVariables,
+  );
+  const transportType =
+    getNestedStringProperty(firstPackage, ["transport", "type"]) ===
+    "streamable-http"
+      ? "streamable-http"
+      : "stdio";
+  const packageRef = getOfficialPackageRef(firstPackage);
+  if (!packageRef) return null;
+
+  return {
+    name: getOptionalStringProperty(server, "title") ?? server.name,
+    description: getOptionalStringProperty(server, "description") ?? "",
+    serverType: "local",
+    authMethod: "none",
+    includeBearerPrefix: true,
+    localConfig: {
+      command: packageRef.command,
+      arguments: packageRef.arguments.join("\n"),
+      dockerImage: packageRef.dockerImage ?? "",
+      transportType,
+      httpPort: "",
+      httpPath: "/mcp",
+      serviceAccount: "",
+      envFrom: [],
+      imagePullSecrets: [],
+      environment,
+    },
+  };
+}
+
+function isOfficialRegistryShape(value: unknown):
+  | (JsonObject & {
+      name: string;
+      remotes?: unknown[];
+      packages?: unknown[];
+    })
+  | null {
+  if (!isJsonObject(value) || typeof value.name !== "string") return null;
+  if (!Array.isArray(value.remotes) && !Array.isArray(value.packages)) {
+    return null;
+  }
+  return value as JsonObject & {
+    name: string;
+    remotes?: unknown[];
+    packages?: unknown[];
+  };
+}
+
+function getOfficialPackageRef(pkg: JsonObject): {
+  command: string;
+  arguments: string[];
+  dockerImage?: string;
+} | null {
+  const identifier = getOptionalStringProperty(pkg, "identifier");
+  if (!identifier) return null;
+
+  const version = getOptionalStringProperty(pkg, "version");
+  const registryType = getOptionalStringProperty(pkg, "registryType");
+
+  if (registryType === "npm") {
+    return {
+      command: "npx",
+      arguments: ["-y", version ? `${identifier}@${version}` : identifier],
+    };
+  }
+
+  if (registryType === "pypi") {
+    return {
+      command: "uvx",
+      arguments: [version ? `${identifier}==${version}` : identifier],
+    };
+  }
+
+  if (registryType === "oci") {
+    return { command: "", arguments: [], dockerImage: identifier };
+  }
+
+  return null;
+}
+
+function parseOfficialPackageEnvironment(
+  value: unknown,
+): NonNullable<McpCatalogFormValues["localConfig"]>["environment"] {
+  if (!Array.isArray(value)) return [];
+
+  return value.filter(isJsonObject).flatMap((envVar) => {
+    const key = getOptionalStringProperty(envVar, "name");
+    if (!key) return [];
+
+    return [
+      {
+        key,
+        type: envVar.isSecret ? "secret" : "plain_text",
+        value: undefined,
+        promptOnInstallation: true,
+        required: Boolean(envVar.isRequired),
+        description: getOptionalStringProperty(envVar, "description") ?? "",
+      } as const,
+    ];
+  });
+}
+
+function parseInputDefinitions(value: unknown): Map<string, JsonObject> {
+  const inputs = new Map<string, JsonObject>();
+  if (!Array.isArray(value)) return inputs;
+
+  for (const input of value) {
+    if (!isJsonObject(input) || typeof input.id !== "string") continue;
+    inputs.set(input.id, input);
+  }
+
+  return inputs;
+}
+
+function findNamedServerConfig(
+  value: JsonObject,
+): { name: string; config: JsonObject } | null {
+  const nestedServers = value.mcpServers ?? value.servers;
+  if (isJsonObject(nestedServers)) {
+    const firstServer = firstServerEntry(nestedServers);
+    if (firstServer) return firstServer;
+  }
+
+  const directServer = firstServerEntry(value);
+  if (directServer) return directServer;
+
+  if (looksLikeMcpClientServerConfig(value)) {
+    return {
+      name: getOptionalStringProperty(value, "name") ?? "",
+      config: value,
+    };
+  }
+
+  return null;
+}
+
+function firstServerEntry(
+  servers: JsonObject,
+): { name: string; config: JsonObject } | null {
+  for (const [name, config] of Object.entries(servers)) {
+    if (!isJsonObject(config) || !looksLikeMcpClientServerConfig(config)) {
+      continue;
+    }
+    return { name, config };
+  }
+  return null;
+}
+
+function looksLikeMcpClientServerConfig(value: JsonObject): boolean {
+  return (
+    typeof value.command === "string" ||
+    typeof value.url === "string" ||
+    Array.isArray(value.args) ||
+    Array.isArray(value.arguments) ||
+    isJsonObject(value.env) ||
+    isJsonObject(value.headers)
+  );
+}
+
+function mapMcpClientConfigToFormValues(
+  name: string,
+  config: JsonObject,
+  inputs: Map<string, JsonObject>,
+): PastedMcpServerConfig {
+  const url = getOptionalStringProperty(config, "url");
+  const configType = getOptionalStringProperty(config, "type");
+  const headerConfig = parseHeaders(config.headers, inputs);
+
+  if (url || configType === "http" || configType === "streamable-http") {
+    return {
+      name,
+      serverType: "remote",
+      serverUrl: url ?? "",
+      authMethod: headerConfig.authMethod,
+      includeBearerPrefix: headerConfig.includeBearerPrefix,
+      authHeaderName: headerConfig.authHeaderName,
+      additionalHeaders: headerConfig.additionalHeaders,
+    };
+  }
+
+  const args = parseStringArray(config.args ?? config.arguments);
+  return {
+    name,
+    serverType: "local",
+    authMethod: "none",
+    includeBearerPrefix: true,
+    localConfig: {
+      command: getOptionalStringProperty(config, "command") ?? "",
+      arguments: args.join("\n"),
+      environment: parseEnvObject(config.env, inputs),
+      envFrom: [],
+      dockerImage: getOptionalStringProperty(config, "dockerImage") ?? "",
+      transportType:
+        configType === "streamable-http" ? "streamable-http" : "stdio",
+      httpPort: "",
+      httpPath: "/mcp",
+      serviceAccount: "",
+      imagePullSecrets: [],
+    },
+  };
+}
+
+function parseHeaders(
+  value: unknown,
+  inputs: Map<string, JsonObject>,
+): Pick<
+  PastedMcpServerConfig,
+  "authMethod" | "includeBearerPrefix" | "authHeaderName" | "additionalHeaders"
+> {
+  const result: Pick<
+    PastedMcpServerConfig,
+    | "authMethod"
+    | "includeBearerPrefix"
+    | "authHeaderName"
+    | "additionalHeaders"
+  > = {
+    authMethod: "none",
+    includeBearerPrefix: true,
+    authHeaderName: "",
+    additionalHeaders: [],
+  };
+  if (!isJsonObject(value)) return result;
+
+  for (const [headerName, rawValue] of Object.entries(value)) {
+    if (typeof rawValue !== "string") continue;
+
+    const placeholder = getPlaceholderInputId(rawValue);
+    const input = placeholder ? inputs.get(placeholder) : undefined;
+    const isAuthorization = headerName.toLowerCase() === "authorization";
+    const isBearer = /^bearer\s+/i.test(rawValue);
+
+    if (isAuthorization) {
+      result.authMethod = "bearer";
+      result.includeBearerPrefix = isBearer;
+      result.authHeaderName = "";
+      continue;
+    }
+
+    result.additionalHeaders?.push({
+      headerName,
+      promptOnInstallation: Boolean(placeholder),
+      required: Boolean(input?.required ?? placeholder),
+      value: placeholder ? undefined : rawValue,
+      description:
+        getOptionalStringProperty(input, "description") ??
+        `Sent as ${headerName}`,
+      includeBearerPrefix: isBearer,
+      sensitive: Boolean(input?.password) || isSensitiveKey(headerName),
+    });
+  }
+
+  return result;
+}
+
+function parseEnvObject(
+  value: unknown,
+  inputs: Map<string, JsonObject>,
+): NonNullable<McpCatalogFormValues["localConfig"]>["environment"] {
+  if (!isJsonObject(value)) return [];
+
+  return Object.entries(value).flatMap(([key, rawValue]) => {
+    if (
+      typeof rawValue !== "string" &&
+      typeof rawValue !== "number" &&
+      typeof rawValue !== "boolean"
+    ) {
+      return [];
+    }
+
+    const stringValue = String(rawValue);
+    const placeholder = getPlaceholderInputId(stringValue);
+    const input = placeholder ? inputs.get(placeholder) : undefined;
+    const shouldPrompt =
+      Boolean(placeholder) || isPlaceholderValue(stringValue);
+
+    return [
+      {
+        key,
+        type: getEnvValueType(key, rawValue, input),
+        value: shouldPrompt ? undefined : stringValue,
+        promptOnInstallation: shouldPrompt,
+        required: shouldPrompt ? true : undefined,
+        description: getOptionalStringProperty(input, "description") ?? "",
+      },
+    ];
+  });
+}
+
+function getEnvValueType(
+  key: string,
+  value: string | number | boolean,
+  input: JsonObject | undefined,
+): "plain_text" | "secret" | "boolean" | "number" {
+  if (input?.password || isSensitiveKey(key)) return "secret";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "number") return "number";
+  return "plain_text";
+}
+
+function parseStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .filter(
+      (item): item is string | number | boolean =>
+        typeof item === "string" ||
+        typeof item === "number" ||
+        typeof item === "boolean",
+    )
+    .map(String);
+}
+
+function getPlaceholderInputId(value: string): string | null {
+  return value.match(/\$\{input:([^}]+)\}/)?.[1] ?? null;
+}
+
+function isPlaceholderValue(value: string): boolean {
+  const normalized = value.trim();
+  return (
+    /^<[^>]+>$/.test(normalized) ||
+    /^YOUR[_\s-]?[A-Z0-9_ -]+(?:HERE)?$/i.test(normalized) ||
+    /^(replace|insert)[_\s-]/i.test(normalized)
+  );
+}
+
+function isSensitiveKey(key: string): boolean {
+  return /(token|secret|password|passwd|api[_-]?key|credential)/i.test(key);
+}
+
+function isJsonObject(value: unknown): value is JsonObject {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function getNestedStringProperty(
+  value: unknown,
+  path: string[],
+): string | undefined {
+  let current: unknown = value;
+  for (const key of path) {
+    if (!isJsonObject(current)) return undefined;
+    current = current[key];
+  }
+  return typeof current === "string" ? current : undefined;
 }
 
 // Build create-form values from an existing catalog item for cloning. A clone

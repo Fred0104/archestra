@@ -1,10 +1,176 @@
 import type { McpCatalogFormValues } from "./mcp-catalog-form.types";
 import {
   buildCloneFormValues,
+  parsePastedMcpServerConfig,
   transformCatalogItemToFormValues,
   transformExternalCatalogToFormValues,
   transformFormToApiData,
 } from "./mcp-catalog-form.utils";
+
+describe("parsePastedMcpServerConfig", () => {
+  it("parses Claude-style local server configs with args and env placeholders", () => {
+    const result = parsePastedMcpServerConfig(
+      JSON.stringify({
+        mcpServers: {
+          sonarqube: {
+            command: "docker",
+            args: [
+              "run",
+              "--init",
+              "--rm",
+              "-e",
+              "SONARQUBE_TOKEN",
+              "mcp/sonarqube",
+            ],
+            env: {
+              SONARQUBE_TOKEN: "<token>",
+              SONARQUBE_ORG: "demo-org",
+            },
+          },
+        },
+      }),
+    );
+
+    expect(result).toMatchObject({
+      name: "sonarqube",
+      serverType: "local",
+      localConfig: {
+        command: "docker",
+        arguments: "run\n--init\n--rm\n-e\nSONARQUBE_TOKEN\nmcp/sonarqube",
+        environment: [
+          {
+            key: "SONARQUBE_TOKEN",
+            type: "secret",
+            promptOnInstallation: true,
+            required: true,
+          },
+          {
+            key: "SONARQUBE_ORG",
+            type: "plain_text",
+            value: "demo-org",
+            promptOnInstallation: false,
+          },
+        ],
+      },
+    });
+  });
+
+  it("parses VS Code-style HTTP configs with input-backed authorization", () => {
+    const inputPlaceholder = "${" + "input:github_mcp_pat}";
+    const result = parsePastedMcpServerConfig(
+      JSON.stringify({
+        servers: {
+          github: {
+            type: "http",
+            url: "https://api.githubcopilot.com/mcp/",
+            headers: {
+              Authorization: `Bearer ${inputPlaceholder}`,
+            },
+          },
+        },
+        inputs: [
+          {
+            type: "promptString",
+            id: "github_mcp_pat",
+            description: "GitHub Personal Access Token",
+            password: true,
+          },
+        ],
+      }),
+    );
+
+    expect(result).toMatchObject({
+      name: "github",
+      serverType: "remote",
+      serverUrl: "https://api.githubcopilot.com/mcp/",
+      authMethod: "bearer",
+      includeBearerPrefix: true,
+      authHeaderName: "",
+    });
+  });
+
+  it("parses Archestra registry manifests through the existing importer", () => {
+    const result = parsePastedMcpServerConfig(
+      JSON.stringify({
+        name: "github",
+        display_name: "GitHub",
+        description: "GitHub MCP",
+        server: {
+          type: "remote",
+          url: "https://api.githubcopilot.com/mcp/",
+        },
+        user_config: {
+          access_token: {
+            type: "string",
+            title: "Access Token",
+            required: true,
+            sensitive: true,
+          },
+        },
+      }),
+    );
+
+    expect(result).toMatchObject({
+      name: "GitHub",
+      description: "GitHub MCP",
+      serverType: "remote",
+      serverUrl: "https://api.githubcopilot.com/mcp/",
+      authMethod: "bearer",
+    });
+  });
+
+  it("parses official registry npm package configs", () => {
+    const result = parsePastedMcpServerConfig(
+      JSON.stringify({
+        server: {
+          name: "ai.agenttrust/mcp-server",
+          title: "AgentTrust",
+          description: "Identity and trust for agents",
+          packages: [
+            {
+              registryType: "npm",
+              identifier: "@agenttrust/mcp-server",
+              version: "1.1.1",
+              transport: { type: "stdio" },
+              environmentVariables: [
+                {
+                  name: "AGENTTRUST_API_KEY",
+                  description: "Your AgentTrust API key",
+                  isRequired: true,
+                  isSecret: true,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    expect(result).toMatchObject({
+      name: "AgentTrust",
+      description: "Identity and trust for agents",
+      serverType: "local",
+      localConfig: {
+        command: "npx",
+        arguments: "-y\n@agenttrust/mcp-server@1.1.1",
+        transportType: "stdio",
+        environment: [
+          {
+            key: "AGENTTRUST_API_KEY",
+            type: "secret",
+            promptOnInstallation: true,
+            required: true,
+            description: "Your AgentTrust API key",
+          },
+        ],
+      },
+    });
+  });
+
+  it("ignores non-json paste content", () => {
+    expect(parsePastedMcpServerConfig("--verbose")).toBeNull();
+  });
+});
 
 describe("transformFormToApiData", () => {
   it("maps custom auth and additional headers into userConfig", () => {
